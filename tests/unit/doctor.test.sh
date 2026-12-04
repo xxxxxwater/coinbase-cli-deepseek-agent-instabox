@@ -30,6 +30,16 @@ out=$(COINBASE_KEY_FILE="$TESTDIR/ec.json" NODE_OPTIONS=--dns-result-order=ipv4f
 assert_contains "$out" "ECDSA" "识别为 ECDSA"
 assert_not_contains "$out" "必须换 ECDSA" "不该报 Ed25519 错误"
 
+echo "通过数只统计通过的检查"
+mkdir -p "$TESTDIR/node22" "$TESTDIR/empty-home"
+printf '#!/bin/sh\necho v22.0.0\n' > "$TESTDIR/node22/node"
+chmod +x "$TESTDIR/node22/node"
+out=$(HOME="$TESTDIR/empty-home" PATH="$TESTDIR/node22:$PATH" COINBASE_KEY_FILE="$TESTDIR/ec.json" \
+  NODE_OPTIONS=--dns-result-order=ipv4first bash "$DOC")
+passed=$(printf '%s\n' "$out" | grep -c '^✓ ')
+warned=$(printf '%s\n' "$out" | grep -c '^! ')
+assert_contains "$out" "${passed} 项通过，${warned} 项警告" "警告和跳过都不计入通过数"
+
 echo "Ed25519 key：必须明确判失败"
 mkkey "$TESTDIR/ed.json" ed25519
 out=$(COINBASE_KEY_FILE="$TESTDIR/ed.json" NODE_OPTIONS='' bash "$DOC" 2>&1); rc=$?
@@ -41,6 +51,25 @@ echo "--json 是合法 JSON 且字段齐全"
 COINBASE_KEY_FILE="$TESTDIR/ec.json" bash "$DOC" --json 2>/dev/null > "$TESTDIR/out.json"
 assert_eq "$(python3 -c 'import json;d=json.load(open("'$TESTDIR/out.json'"));print("ok" if {"ok","failed","warned","checks"}<=set(d) else "missing")')" "ok" "顶层字段齐全"
 assert_eq "$(python3 -c 'import json;d=json.load(open("'$TESTDIR/out.json'"));print(all({"check","status","message"}<=set(c) for c in d["checks"]))')" "True" "每条检查字段齐全"
+
+echo "--json 保留跨行建议和路径中的制表符"
+missing_key="$TESTDIR/"$'missing\tkey\nfile'
+COINBASE_KEY_FILE="$missing_key" NODE_OPTIONS='' bash "$DOC" --json > "$TESTDIR/multiline.json"
+assert_exit "$?" 2 "缺少 key 时 JSON 模式仍返回失败"
+if python3 - "$TESTDIR/multiline.json" "$missing_key" <<'PYTHON'
+import json, sys
+with open(sys.argv[1]) as stream:
+    checks = json.load(stream)["checks"]
+by_id = {row["check"]: row for row in checks}
+assert all(row["status"] in {"ok", "warn", "fail", "skip"} for row in checks)
+assert by_id["key.file"]["message"] == "找不到 key 文件：" + sys.argv[2]
+assert "\n" in by_id["node.ipv4"]["hint"] and "修法：" in by_id["node.ipv4"]["hint"]
+PYTHON
+then
+  ok "每个检查只占一条记录，字段内的换行和制表符原样保留"
+else
+  bad "JSON 字段内容或记录边界错误"
+fi
 
 echo "--quiet 不打印通过的项"
 out=$(COINBASE_KEY_FILE="$TESTDIR/ed.json" bash "$DOC" --quiet 2>&1)
@@ -87,5 +116,35 @@ STUB_SKILLS="No bundled skills found." HOME="$TESTDIR/home" CB_DOCTOR_SKIP_NET=1
   bash "$ROOT/scripts/cb-doctor.sh" > "$TESTDIR/sk.txt" 2>&1
 assert_contains "$(cat "$TESTDIR/sk.txt")" "skills.bundled" "谎报时仍然报这一项"
 assert_contains "$(cat "$TESTDIR/sk.txt")" "import.meta.url" "解释根因"
+
+echo "systemd：仅检查已安装服务，失败和停止均需告警"
+cat > "$STUB_DIR/systemctl" <<'STUB'
+#!/usr/bin/env bash
+unit=${!#}
+case "$unit" in
+  tg-agent) state=${TG_STATE:-failed} ;;
+  coinbase-stack) state=${STACK_STATE:-inactive} ;;
+  *) exit 1 ;;
+esac
+case "$1" in
+  show)
+    if [ "$state" = missing ]; then
+      printf 'LoadState=not-found\nActiveState=inactive\n'
+    else
+      printf 'LoadState=loaded\nActiveState=%s\n' "$state"
+    fi ;;
+  is-active)
+    printf '%s\n' "$state"
+    [ "$state" = active ] || exit 3 ;;
+  *) exit 1 ;;
+esac
+STUB
+chmod +x "$STUB_DIR/systemctl"
+out=$(bash "$DOC" --quiet)
+assert_contains "$out" "tg-agent failed" "已安装的中继服务失败时发出告警"
+assert_contains "$out" "coinbase-stack inactive" "已安装的自检服务停止时发出告警"
+out=$(TG_STATE=active STACK_STATE=missing bash "$DOC")
+assert_contains "$out" "tg-agent active" "运行中的中继服务通过"
+assert_not_contains "$out" "relay.stack" "未安装的可选服务不告警"
 
 finish

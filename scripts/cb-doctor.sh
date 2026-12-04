@@ -27,20 +27,24 @@ for a in "$@"; do
   esac
 done
 
-ROWS=()          # "状态<TAB>编号<TAB>说明<TAB>建议"
-FAILED=0; WARNED=0
+FIELDS=()         # JSON 输出每项四个字段，字段内允许换行与制表符
+PASSED=0; FAILED=0; WARNED=0; SKIPPED=0
 
 # record <ok|warn|fail|skip> <编号> <说明> [建议]
 # skip 用于"这次显式不检查"（比如离线环境跳过出网探测）。
 # 它既不算通过也不算失败 —— 假装通过会骗人，算失败又会误报。
 record() {
   local st=$1 id=$2 msg=$3 hint=${4:-}
-  ROWS+=("${st}"$'\t'"${id}"$'\t'"${msg}"$'\t'"${hint}")
   case "$st" in
+    ok)   PASSED=$((PASSED+1)) ;;
+    skip) SKIPPED=$((SKIPPED+1)) ;;
     fail) FAILED=$((FAILED+1)) ;;
     warn) WARNED=$((WARNED+1)) ;;
   esac
-  [ "$JSON" -eq 1 ] && return 0
+  if [ "$JSON" -eq 1 ]; then
+    FIELDS+=("$st" "$id" "$msg" "$hint")
+    return 0
+  fi
   if [ "$QUIET" -eq 1 ]; then
     case "$st" in ok|skip) return 0 ;; esac
   fi
@@ -326,32 +330,33 @@ print(e.get("ANTHROPIC_BASE_URL", ""))' 2>/dev/null)
 fi
 
 # ---------- 10. 可选：Telegram 中继器 ----------
+check_service() {
+  local unit=$1 check=$2 active_msg=$3 hint=${4:-} properties load_state state
+  properties=$(systemctl show --property=LoadState,ActiveState "$unit" 2>/dev/null) || return 0
+  load_state=$(sed -n 's/^LoadState=//p' <<< "$properties")
+  case "$load_state" in ''|not-found) return 0 ;; esac
+  state=$(sed -n 's/^ActiveState=//p' <<< "$properties")
+  if [ "$state" = active ]; then
+    record ok "$check" "$active_msg"
+  else
+    record warn "$check" "$unit ${state:-unknown}" "$hint"
+  fi
+}
+
 if command -v systemctl >/dev/null; then
-  if st=$(systemctl is-active tg-agent 2>/dev/null); then
-    if [ "$st" = "active" ]; then
-      record ok relay.tg "tg-agent active"
-    else
-      record warn relay.tg "tg-agent ${st}"
-    fi
-  fi
-  if st=$(systemctl is-active coinbase-stack 2>/dev/null); then
-    if [ "$st" = "active" ]; then
-      record ok relay.stack "coinbase-stack active（开机自检已通过）"
-    else
-      record warn relay.stack "coinbase-stack ${st}" "journalctl -u coinbase-stack -n 50"
-    fi
-  fi
+  check_service tg-agent relay.tg "tg-agent active"
+  check_service coinbase-stack relay.stack "coinbase-stack active（开机自检已通过）" \
+    "journalctl -u coinbase-stack -n 50"
 fi
 
 # ---------- 输出 ----------
 if [ "$JSON" -eq 1 ]; then
-  printf '%s\n' "${ROWS[@]}" | python3 -c '
+  printf '%s\0' "${FIELDS[@]}" | python3 -c '
 import sys, json
+fields = sys.stdin.buffer.read().decode("utf-8", errors="replace").split("\0")[:-1]
 rows = []
-for line in sys.stdin:
-    line = line.rstrip("\n")
-    if not line: continue
-    st, cid, msg, hint = (line.split("\t") + ["", "", ""])[:4]
+for i in range(0, len(fields), 4):
+    st, cid, msg, hint = fields[i:i+4]
     rows.append({"check": cid, "status": st, "message": msg, "hint": hint})
 print(json.dumps({"ok": not any(r["status"] == "fail" for r in rows),
                   "failed": sum(r["status"] == "fail" for r in rows),
@@ -360,13 +365,12 @@ print(json.dumps({"ok": not any(r["status"] == "fail" for r in rows),
                   "checks": rows}, ensure_ascii=False, indent=2))'
 else
   cb_hr
-  skipped=$(printf '%s\n' "${ROWS[@]}" | grep -c $'^skip\t' || true)
-  if [ "$FAILED" -eq 0 ] && [ "$WARNED" -eq 0 ] && [ "${skipped:-0}" -eq 0 ]; then
-    printf '%s全部 %d 项检查通过。%s\n' "$CB_C_GRN" "${#ROWS[@]}" "$CB_C_OFF"
+  if [ "$FAILED" -eq 0 ] && [ "$WARNED" -eq 0 ] && [ "$SKIPPED" -eq 0 ]; then
+    printf '%s全部 %d 项检查通过。%s\n' "$CB_C_GRN" "$PASSED" "$CB_C_OFF"
   elif [ "$FAILED" -eq 0 ] && [ "$WARNED" -eq 0 ]; then
-    printf '%s%d 项通过，%d 项跳过。%s\n' "$CB_C_GRN" "${#ROWS[@]}" "${skipped:-0}" "$CB_C_OFF"
+    printf '%s%d 项通过，%d 项跳过。%s\n' "$CB_C_GRN" "$PASSED" "$SKIPPED" "$CB_C_OFF"
   elif [ "$FAILED" -eq 0 ]; then
-    printf '%s%d 项通过，%d 项警告，没有失败项。%s\n' "$CB_C_YEL" "${#ROWS[@]}" "$WARNED" "$CB_C_OFF"
+    printf '%s%d 项通过，%d 项警告，没有失败项。%s\n' "$CB_C_YEL" "$PASSED" "$WARNED" "$CB_C_OFF"
   else
     printf '%s%d 项失败，%d 项警告。按上面的 → 提示逐条处理。%s\n' \
       "$CB_C_RED" "$FAILED" "$WARNED" "$CB_C_OFF"
